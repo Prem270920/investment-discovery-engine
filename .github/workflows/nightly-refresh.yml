@@ -1,0 +1,239 @@
+# Nightly data refresh: rebuild the database, check it, test, publish a new
+# image to GHCR and deploy it to Render.
+#
+# Every step before "Deploy to Render" can stop the run. Steps run in order and
+# a failing one ends the job, so if the data, the checks or the build go wrong,
+# nothing is deployed and the site keeps serving yesterday's image.
+
+name: Nightly data refresh
+
+on:
+  schedule:
+    # 22:30 UTC, after the US close (21:00 UTC in winter, 20:00 in summer) and
+    # before the ASX opens. Tuesday to Saturday picks up Monday to Friday's
+    # trading. GitHub can start scheduled runs a little late.
+    - cron: "30 22 * * 2-6"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+# Two refreshes at once would race to deploy; let the later one wait its turn.
+concurrency:
+  group: nightly-refresh
+  cancel-in-progress: false
+
+env:
+  SITE_URL: https://discovery-engine-ommq.onrender.com
+  EXPECTED_ASSETS: "56"
+  EXPECTED_ARIMA_FORECASTS: "56"
+  MIN_GRU_OK: "50"
+  DATABASE_FILE: data/investments.db
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@v5
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-ml.txt
+            requirements-dev.txt
+
+      - name: Install Python dependencies, with the CPU only torch
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt -r requirements-dev.txt
+          python -m pip install -r requirements-ml.txt --index-url https://download.pytorch.org/whl/cpu
+          python -c "import torch; print('torch', torch.__version__, 'CUDA available:', torch.cuda.is_available())"
+
+      - name: Rebuild the database
+        run: python -m src.pipeline --recreate
+
+      - name: Sanity check the database
+        id: database
+        run: |
+          python - <<'PY'
+          import os
+          import sqlite3
+          import sys
+
+          database = sqlite3.connect(os.environ["DATABASE_FILE"])
+
+          def count(query):
+              return database.execute(query).fetchone()[0]
+
+          assets = count("SELECT COUNT(*) FROM assets WHERE is_benchmark = 0")
+          arima_forecasts = count("SELECT COUNT(DISTINCT symbol) FROM forecasts WHERE lens = 'arima'")
+          gru_ok = count("SELECT COUNT(*) FROM forecast_meta WHERE gru_status = 'ok'")
+          data_as_of = count(
+              "SELECT MAX(p.date) FROM prices p JOIN assets a ON a.symbol = p.symbol WHERE a.is_benchmark = 0"
+          )
+          metrics_computed = count("SELECT MAX(computed_at) FROM asset_metrics")
+
+          expected_assets = int(os.environ["EXPECTED_ASSETS"])
+          expected_arima = int(os.environ["EXPECTED_ARIMA_FORECASTS"])
+          min_gru_ok = int(os.environ["MIN_GRU_OK"])
+
+          print(f"assets:          {assets} (need {expected_assets})")
+          print(f"ARIMA forecasts: {arima_forecasts} (need {expected_arima})")
+          print(f"GRU results ok:  {gru_ok} (need at least {min_gru_ok})")
+          print(f"data as of:      {data_as_of}")
+          print(f"metrics computed: {metrics_computed}")
+
+          problems = []
+          if assets != expected_assets:
+              problems.append(f"expected {expected_assets} assets, found {assets}")
+          if arima_forecasts != expected_arima:
+              problems.append(f"expected {expected_arima} ARIMA forecasts, found {arima_forecasts}")
+          if gru_ok < min_gru_ok:
+              problems.append(f"expected at least {min_gru_ok} GRU results with status ok, found {gru_ok}")
+          if data_as_of is None or metrics_computed is None:
+              problems.append("no prices or no metrics stored")
+          if problems:
+              for problem in problems:
+                  print(f"::error::{problem}")
+              sys.exit(1)
+
+          # The deploy is confirmed later by matching these on the live site.
+          with open(os.environ["GITHUB_OUTPUT"], "a") as outputs:
+              outputs.write(f"data_as_of={data_as_of}\n")
+              outputs.write(f"metrics_computed={metrics_computed}\n")
+          PY
+
+      - name: Run the Python tests
+        run: python -m pytest -m "not slow"
+
+      - name: Set up Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Run the frontend tests
+        working-directory: frontend
+        run: |
+          npm ci
+          npm test
+
+      - name: Name the image and its tags
+        id: image
+        run: |
+          # GHCR names must be lowercase; the repository owner isn't.
+          image="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          date_tag="$(date -u +%Y%m%d)"
+          short_sha="${GITHUB_SHA::7}"
+          echo "name=${image}" >> "$GITHUB_OUTPUT"
+          echo "date_tag=${date_tag}" >> "$GITHUB_OUTPUT"
+          echo "dated=${image}:${date_tag}" >> "$GITHUB_OUTPUT"
+          {
+            echo "tags<<TAGS"
+            echo "${image}:latest"
+            echo "${image}:${date_tag}"
+            echo "${image}:${short_sha}"
+            echo "TAGS"
+          } >> "$GITHUB_OUTPUT"
+          echo "Publishing ${image} as latest, ${date_tag} and ${short_sha}"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push the image
+        uses: docker/build-push-action@v6
+        with:
+          # The checked out folder, so the database built above goes in.
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.image.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Nothing has reached the live site before this point.
+      - name: Deploy to Render
+        env:
+          RENDER_DEPLOY_HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+          DATED_IMAGE: ${{ steps.image.outputs.dated }}
+        run: |
+          if [ -z "${RENDER_DEPLOY_HOOK_URL}" ]; then
+            echo "::error::The RENDER_DEPLOY_HOOK_URL secret is not set"
+            exit 1
+          fi
+          encoded_image="$(python -c 'import os, urllib.parse; print(urllib.parse.quote(os.environ["DATED_IMAGE"], safe=""))')"
+          # The hook already carries its key as a query string, so imgURL joins it with &.
+          case "${RENDER_DEPLOY_HOOK_URL}" in
+            *\?*) joiner="&" ;;
+            *) joiner="?" ;;
+          esac
+          # The body and the URL are never printed: the URL holds the deploy key.
+          status="$(curl --silent --show-error --output /dev/null --write-out '%{http_code}' \
+            --request POST "${RENDER_DEPLOY_HOOK_URL}${joiner}imgURL=${encoded_image}")"
+          echo "Render answered the deploy hook with HTTP ${status} for ${DATED_IMAGE}"
+          case "${status}" in
+            2??) ;;
+            *) echo "::error::The deploy hook was refused (HTTP ${status})"; exit 1 ;;
+          esac
+
+      - name: Wait for the new data to be live
+        env:
+          EXPECTED_DATA_AS_OF: ${{ steps.database.outputs.data_as_of }}
+          EXPECTED_METRICS_COMPUTED: ${{ steps.database.outputs.metrics_computed }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import sys
+          import time
+          import urllib.request
+          from datetime import datetime
+
+          health_url = os.environ["SITE_URL"].rstrip("/") + "/api/health"
+          expected_date = os.environ["EXPECTED_DATA_AS_OF"]
+          # data_as_of alone can't tell old from new on a day the market was
+          # shut, when both images hold the same date. The metrics timestamp is
+          # unique to this run's database, so together they prove the new
+          # image is the one answering.
+          expected_metrics = datetime.fromisoformat(os.environ["EXPECTED_METRICS_COMPUTED"])
+          deadline = time.monotonic() + 10 * 60
+          attempt = 0
+
+          while True:
+              attempt += 1
+              seconds_left = deadline - time.monotonic()
+              try:
+                  # The Free plan can take about a minute to start a new instance.
+                  with urllib.request.urlopen(health_url, timeout=max(5, min(60, seconds_left))) as response:
+                      health = json.load(response)
+                  live_date = health.get("data_as_of")
+                  live_metrics = health.get("metrics_last_computed")
+                  print(f"attempt {attempt}: data_as_of {live_date}, metrics_last_computed {live_metrics}")
+                  if live_date == expected_date and live_metrics and datetime.fromisoformat(live_metrics) == expected_metrics:
+                      print(f"Live: data as of {expected_date}")
+                      break
+              except Exception as error:  # noqa: BLE001 - a cold start or a deploy in progress
+                  print(f"attempt {attempt}: not answering yet ({type(error).__name__})")
+              if time.monotonic() + 20 > deadline:
+                  print(f"::error::After 10 minutes the site still isn't serving data as of {expected_date}")
+                  sys.exit(1)
+              time.sleep(20)
+          PY

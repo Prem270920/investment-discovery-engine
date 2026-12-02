@@ -80,6 +80,10 @@ class HealthStatus(BaseModel):
     asset_count: int
     benchmark_count: int
     metrics_last_computed: datetime | None = None
+    # The latest trading day in the stored prices of the browsable assets.
+    # Benchmarks and the FX series are left out: FX trades almost round the
+    # clock, so its newest bar can carry a date the assets haven't reached.
+    data_as_of: date | None = None
     warnings: list[str] = []
     capabilities: Capabilities = Capabilities()
 

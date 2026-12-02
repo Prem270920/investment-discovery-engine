@@ -97,6 +97,21 @@ docker run --rm --platform linux/amd64 -p 8000:8000 discovery-engine
 
 Then open http://localhost:8000. The app listens on `$PORT` when the host sets one, and on 8000 otherwise. Torch isn't in the image, but the GRU lens still shows: its results were computed by the pipeline and are read from the database like everything else. To publish fresh data, run the pipeline and rebuild the image.
 
+### How the data stays fresh
+
+A GitHub Actions workflow, `.github/workflows/nightly-refresh.yml`, refreshes the live site at 22:30 UTC Tuesday to Saturday, after the US market closes. It can also be started by hand from the Actions tab. Each run:
+
+1. Rebuilds the database from scratch with the full pipeline, GRU included (CPU only torch on the runner).
+2. Checks the result: 56 assets, 56 ARIMA forecasts and at least 50 GRU results, then runs both test suites.
+3. Builds the image and pushes it to GHCR as `latest`, as the date (`YYYYMMDD`) and as the short commit SHA.
+4. Asks Render to deploy that night's date tagged image, then watches `/api/health` for up to 10 minutes until it reports the new `data_as_of`.
+
+If anything before the deploy fails, nothing is deployed and the site keeps serving the previous night's data. `data_as_of` on `/api/health` always says which trading day the live data runs through.
+
+The workflow needs two things set up once: a `RENDER_DEPLOY_HOOK_URL` repository secret holding the service's deploy hook, and write access for this repository on the GHCR package (package settings, Manage Actions access).
+
+**Rolling back.** Every night's image stays in GHCR under its date. To go back to an earlier day, open the service in the Render dashboard, change the image URL's tag to that date in Settings (for example `ghcr.io/prem270920/investment-discovery-engine:20261201`), save, and deploy. The next nightly run will deploy a fresh image again, so disable the workflow in the Actions tab first if the rollback should stick.
+
 ---
 
 ## How it fits together

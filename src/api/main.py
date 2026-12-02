@@ -55,6 +55,32 @@ from fastapi.middleware.cors import CORSMiddleware
 logging.basicConfig(level=LOG_LEVEL, format="%(asctime)s  %(levelname)-7s  %(name)s  %(message)s", datefmt="%H:%M:%S")
 logger = logging.getLogger("api")
 
+HEALTH_PATH = "/api/health"
+
+
+class SkipHealthCheckAccessLog(logging.Filter):
+    """Drop uvicorn's access log line for successful health checks.
+
+    Render polls the health endpoint every few seconds, which would bury real
+    traffic in the logs. A failing health check is still logged, since that
+    is exactly the line worth finding. uvicorn's access record carries its
+    arguments as (client, method, path with query, http version, status).
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        request_args = record.args if isinstance(record.args, tuple) else ()
+        if len(request_args) < 5 or not isinstance(request_args[2], str):
+            return True
+        requested_path = request_args[2].split("?", 1)[0]
+        status_code = request_args[4]
+        succeeded = isinstance(status_code, int) and status_code < 400
+        return not (requested_path == HEALTH_PATH and succeeded)
+
+
+# uvicorn sets up its loggers before importing the app, so a filter added here
+# stays in place for the life of the server.
+logging.getLogger("uvicorn.access").addFilter(SkipHealthCheckAccessLog())
+
 # Mirrors forecasting.BACKTEST_DAYS and compute_neural_forecasts.GRU_OK.
 # Copied rather than imported so the API never loads statsmodels or torch;
 # a test fails if either drifts.
@@ -179,7 +205,7 @@ def _sparkline_closes(db: Session, symbols: list[str]) -> dict[str, list[float]]
     return thinned
 
 
-@app.get("/api/health", response_model=HealthStatus, tags=["system"])
+@app.get(HEALTH_PATH, response_model=HealthStatus, tags=["system"])
 def health(db: Session = Depends(get_db)) -> HealthStatus:
     """Liveness + DATA FRESHNESS check.
 
@@ -196,6 +222,11 @@ def health(db: Session = Depends(get_db)) -> HealthStatus:
             select(func.count()).select_from(Asset).where(Asset.is_benchmark == True)  # noqa: E712
         ) or 0
         last_computed = db.scalar(select(func.max(AssetMetric.computed_at)))
+        data_as_of = db.scalar(
+            select(func.max(Price.date))
+            .join(Asset, Asset.symbol == Price.symbol)
+            .where(Asset.is_benchmark == False)  # noqa: E712
+        )
         # Judged from stored results, not from whether torch imports here:
         # the API serves what the pipeline wrote and never runs the GRU itself.
         neural_forecast_ready = db.scalar(
@@ -226,6 +257,7 @@ def health(db: Session = Depends(get_db)) -> HealthStatus:
         asset_count=asset_count,
         benchmark_count=benchmark_count,
         metrics_last_computed=last_computed,
+        data_as_of=data_as_of,
         warnings=warnings,
         capabilities=Capabilities(neural_forecast=neural_forecast_ready),
     )
