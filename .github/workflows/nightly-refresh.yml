@@ -133,10 +133,10 @@ jobs:
           image="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
           date_tag="$(date -u +%Y%m%d)"
           short_sha="${GITHUB_SHA::7}"
-          echo "name=${image}" >> "$GITHUB_OUTPUT"
-          echo "date_tag=${date_tag}" >> "$GITHUB_OUTPUT"
-          echo "dated=${image}:${date_tag}" >> "$GITHUB_OUTPUT"
           {
+            echo "name=${image}"
+            echo "date_tag=${date_tag}"
+            echo "dated=${image}:${date_tag}"
             echo "tags<<TAGS"
             echo "${image}:latest"
             echo "${image}:${date_tag}"
